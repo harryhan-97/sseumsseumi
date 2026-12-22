@@ -2225,7 +2225,8 @@ button.lg-row{cursor:pointer;} button.lg-row:hover{background:#F7FAF8;} button.l
             <datalist id="shareNames"></datalist>
           </div>
           <div class="field" id="f_deduction_wrap"><label>공제액 (정산·환급받은 금액)</label><input type="text" inputmode="numeric" id="f_deduction" oninput="formatAmtField(this)" value="0">
-            <div class="field-hint">카드는 전액 결제하신 것으로 보고 MR은 그대로 적립됩니다. 이 금액은 실제 지출 집계에서만 차감됩니다.</div>
+            <div class="chips hidden" id="f_dedKind"><button type="button" class="chip" id="dedCancelTab" aria-pressed="false" onclick="setDedCancel(!DED_CANCEL)">부분취소</button></div>
+            <div class="field-hint" id="f_dedHint">카드는 전액 결제하신 것으로 보고 MR은 그대로 적립됩니다. 이 금액은 실제 지출 집계에서만 차감됩니다.</div>
           </div>
           <div class="field hidden" id="f_tag_wrap"><label>혜택 (선택)</label>
             <select id="f_tag"></select>
@@ -3323,11 +3324,21 @@ function scCardView(list) {
   list.forEach(t => {
     if (!t.splitId) { out.push(t); return; }
     const k = g.get(t.splitId);
-    if (!k) { const v = Object.assign({}, t, { splitIds: [t.id] }); g.set(t.splitId, v); out.push(v); return; }
-    k.amount += t.amount; k.deduction = (k.deduction || 0) + (t.deduction || 0); k.splitIds.push(t.id);
+    if (!k) { const v = Object.assign({}, t, { splitIds: [t.id], cancelAmt: cancelPart(t) }); g.set(t.splitId, v); out.push(v); return; }
+    k.amount += t.amount; k.deduction = (k.deduction || 0) + (t.deduction || 0); k.splitIds.push(t.id); k.cancelAmt += cancelPart(t);
     if (k.importAmount == null && t.importAmount != null) k.importAmount = t.importAmount;
   });
   return out;
+}
+// 카드 파일의 부분취소 행 ↔ 원결제의 공제액(부분취소 표시)으로 이미 적은 거래
+function scFindPartCancel(r, ledger, used) {
+  const amt = Math.abs(Number(r.cardAmount || r.amount)), amt2 = Math.abs(Number(r.amount));
+  if (!(Number(r.amount) < 0)) return null;
+  return (ledger || []).filter(t => {
+    if (t.type !== 'expense' || t.date > r.date || (used && used.has(t.id)) || (r.method && t.method && r.method !== t.method)) return false;
+    const c = t.cancelAmt != null ? t.cancelAmt : cancelPart(t); if (!c || scDays(t.date, r.date) > 400) return false;
+    return [amt, amt2].some(a => Math.abs(c - a) <= Math.max(2, a * 0.003)) && ((r.approvalNo && t.approvalNo === r.approvalNo) || scMerchantClose(t.merchant, r.merchant));
+  }).sort((a, b) => b.date.localeCompare(a.date))[0] || null;
 }
 function scFindDuplicate(r, existing, index, used, days) { // days: 0 같은 날만 · 1 하루 차이까지(기본)
   if (days == null) days = 1;
@@ -3391,10 +3402,39 @@ function computeMR(tx, settings) {
   if (!settings.mrEligibleMethods.includes(tx.method)) return null; // 현플/현골이 아니면 적립 없음(빈칸)
   if (settings.mrStartDate && tx.date < settings.mrStartDate) return null; // 적립 시작 전 과거 거래(예: 2020년대 데이터)는 제외
   // 구분 나누기(v5.3.0): 한 결제를 나눈 조각은 누적 금액의 차이로 — 조각 합계가 나누기 전 한 건의 적립과 정확히 같다
-  const sb = Number(tx.splitBase) || 0;
-  return sb ? mrOfAmount(tx, sb + tx.amount, settings) - mrOfAmount(tx, sb, settings) : mrOfAmount(tx, tx.amount, settings);
+  // 부분취소(v5.3.3): 공제액 중 '부분취소'로 표시한 금액은 카드 결제 자체가 줄어든 것 → 적립도 남은 결제 금액 기준
+  const src = mrCancelSource(tx);
+  if (src) return mrOfCancel(tx, src, settings); // 원결제와 연결된 취소: 그 결제의 적립만큼 정확히 상쇄
+  const sb = Number(tx.splitBase) || 0, amt = tx.amount - cancelPart(tx);
+  return sb ? mrOfAmount(tx, sb + amt, settings) - mrOfAmount(tx, sb, settings) : mrOfAmount(tx, amt, settings);
 }
+// 공제액 중 부분취소 금액 = 공제액 − 같이 낸 사람 몫 (tx.dedCancel일 때만, 대리결제·정산 공제는 0)
+function cancelPart(tx) {
+  if (!tx || !tx.dedCancel || tx.type !== 'expense' || !(tx.amount > 0)) return 0;
+  const others = (tx.shares || []).reduce((a, s) => a + (Number(s.amount) || 0), 0);
+  return Math.min(tx.amount, Math.max(0, (Number(tx.deduction) || 0) - others));
+}
+// 취소(음수) 거래와 연결된 원결제(구분 나누기로 나눴으면 조각 전부) — 없으면 null
+function mrCancelSource(tx) {
+  if (!tx.cancelOf || !(tx.amount < 0) || typeof STATE === 'undefined' || !STATE) return null;
+  const o = STATE.transactions.find(t => t.id === tx.cancelOf);
+  if (!o || o.type !== 'expense' || !(o.amount > 0)) return null;
+  return o.splitId ? STATE.transactions.filter(t => t.splitId === o.splitId) : [o];
+}
+function mrOfCancel(tx, src, settings) {
+  const earned = src.reduce((a, t) => { const m = computeMR(t, settings); return m == null ? a : (a || 0) + m; }, null);
+  if (earned == null) return null;                                       // 적립되지 않은 결제의 취소는 뺄 것도 없음
+  const paid = src.reduce((a, t) => a + t.amount - cancelPart(t), 0), ids = new Set(src.map(t => t.id));
+  const all = STATE.transactions.filter(t => t.type === 'expense' && t.amount < 0 && ids.has(t.cancelOf));
+  const at = all.findIndex(t => t.id === tx.id), prior = (at < 0 ? all : all.slice(0, at)).reduce((a, t) => a - t.amount, 0);
+  const left = v => { const r = paid - v; return r <= Math.max(1, paid * 0.003) ? 0 : r; }; // 해외 수수료·끝전 차이는 전액 취소로
+  const mr = v => { const r = left(v); return r === 0 ? 0 : v === 0 ? earned : mrOfAmount(src[0], r, settings); };
+  return mr(prior - tx.amount) - mr(prior) || 0;
+}
+// 특별적립 여부(연결된 취소는 원결제의 혜택을 따른다)
+function mrTagOf(tx) { const s = mrCancelSource(tx); return s ? s[0].tag : tx.tag; }
 function mrOfAmount(tx, amount, settings) {
+  if (amount < 0) return -mrOfAmount(tx, -amount, settings) || 0; // 취소: 같은 금액 결제의 적립과 부호만 반대(반올림 차이 없음)
   const isSpecial = tx.tag && settings.specialTags.includes(tx.tag);
   // 해외결제는 청구금액에 해외이용수수료(약 0.177%)가 포함되어 있고, MR은 그 수수료를 뺀 "청구원금"에만 붙는다.
   // 예) 100,522원 해외결제 → 수수료 178원 → 청구원금 100,344원 기준으로 적립 산정
@@ -3466,7 +3506,7 @@ function aggregateMonth(transactions, savings, ym, settings, mrAdjustments) {
   const specialUsage = {};
   settings.specialTags.forEach(tag => specialUsage[tag] = 0);
   txs.filter(t => t.type === 'expense' && t.tag && settings.specialTags.includes(t.tag))
-     .forEach(t => specialUsage[t.tag] += t.amount);
+     .forEach(t => specialUsage[t.tag] += t.amount - cancelPart(t));
   const specialRemain = {};
   settings.specialTags.forEach(tag => specialRemain[tag] = settings.specialTagLimit - specialUsage[tag]);
 
@@ -3477,7 +3517,7 @@ function aggregateMonth(transactions, savings, ym, settings, mrAdjustments) {
     const mr = computeMR(t, settings);
     if (!mr) return;
     mrTotal += mr;
-    const isSpecial = t.tag && settings.specialTags.includes(t.tag);
+    const isSpecial = settings.specialTags.includes(mrTagOf(t));
     if (isSpecial) mrSpecial += mr; else mrGeneral += mr;
   });
   const monthStart = ym + '-01';
@@ -3549,7 +3589,7 @@ function aggregateRange(transactions, savings, startDate, endDate, settings, mrA
     const mr = computeMR(t, settings);
     if (!mr) return;
     mrTotal += mr;
-    const isSpecial = t.tag && settings.specialTags.includes(t.tag);
+    const isSpecial = settings.specialTags.includes(mrTagOf(t));
     if (isSpecial) mrSpecial += mr; else mrGeneral += mr;
   });
   const adjustEntriesR = (mrAdjustments || []).filter(a => a.kind === 'adjust');
@@ -4048,7 +4088,7 @@ function parseStandardWorkbook(XLSXutils, workbook) {
 
 const STORAGE_KEY = 'ledger_app_v1';
 const BRAND_KEY = 'ledger_brand_name';
-const APP_VERSION = 'v5.3.2';
+const APP_VERSION = 'v5.3.3';
 // v4.7.0: 표준양식 템플릿 — 지출·수입·저축을 시트별 단순 표로(제목 1줄 + 행 수 제한 없음, 합계 행 없음).
 // 내 설정의 수단·구분·혜택 목록을 드롭다운으로 넣어 앱 안에서 바로 만든다(설정을 바꾸면 새로 받은 템플릿에 반영).
 const TEMPLATE_ROWS = 10000; // 드롭다운·서식을 미리 걸어 두는 행 수(이보다 많이 적어도 인식은 그대로 됨)
@@ -4949,6 +4989,7 @@ function onMethodChangeForMr() {
   const method = document.getElementById('f_method').value;
   const isMrEligible = TX_TYPE === 'expense' && STATE.settings.mrEligibleMethods.includes(method);
   document.getElementById('f_mrExcluded_wrap').classList.toggle('hidden', !isMrEligible);
+  document.getElementById('f_dedKind').classList.toggle('hidden', !isMrEligible);
   if (!isMrEligible) document.getElementById('f_mrExcluded').checked = false;
   // v4.6.0: 혜택은 현대카드 아멕스(현플·현골) 혜택 분류 — 그 외 수단에서는 칸 자체를 숨긴다(저장 시에도 비움)
   document.getElementById('f_tag_wrap').classList.toggle('hidden', !isMrEligible);
@@ -5042,8 +5083,9 @@ function submitManualForm(evt) {
     eventType: (TX_TYPE === 'expense' && document.getElementById('f_category').value === '경조사') ? (document.getElementById('f_eventType').value || null) : null,
     mrExcluded: TX_TYPE === 'expense' && !document.getElementById('f_mrExcluded_wrap').classList.contains('hidden') && document.getElementById('f_mrExcluded').checked,
   };
-  if (prevTx) Object.keys(prevTx).forEach(k => { if (!(k in tx) && !['fixedId', 'shares'].includes(k)) tx[k] = prevTx[k]; }); // 승인번호·취소 연결 등 창에 없는 값 유지
+  if (prevTx) Object.keys(prevTx).forEach(k => { if (!(k in tx) && !['fixedId', 'shares', 'dedCancel'].includes(k)) tx[k] = prevTx[k]; }); // 승인번호·취소 연결 등 창에 없는 값 유지
   if (shareIn && shareIn.shares && shareIn.shares.length) tx.shares = shareIn.shares;
+  if (DED_CANCEL && tx.type === 'expense' && tx.amount > 0 && tx.deduction > shareSum(tx)) tx.dedCancel = true; // 공제액 = 부분취소(적립도 차감)
   if (editId && !tx.tag) { const prev = STATE.transactions.find(t => t.id === editId); if (prev && prev.tag && TX_TYPE === 'expense' && !isTagEligibleMethod(tx.method) && !(STATE.settings.specialTags || []).includes(prev.tag)) tx.tag = prev.tag; } // 예전 자유입력 혜택 메모만 보존
   const fxSel = TX_TYPE === 'expense' ? document.getElementById('f_fixed').value : '';
   if (fxSel && fxItem(fxSel)) fxLink([tx], fxItem(fxSel)); // 사용자가 고른 고정비 항목에 연결(별칭 학습)
@@ -5581,7 +5623,7 @@ function openCopyModal(srcTxs, targetYm) {
   COPY_STAGE = src.map(t => ({
     src: t.id, include: true, type: t.type, date: shiftDateToMonth(t.date, target), _d0: t.date, _auto: shiftDateToMonth(t.date, target),
     method: t.method || null, category: t.category, merchant: t.merchant || null, memo: shiftMemoMonths(t.memo || '', ymIndex(target) - ymIndex(monthKey(t.date))),
-    amount: t.amount, tag: t.tag || null, deduction: t.deduction || 0, eventType: t.eventType || null, mrExcluded: !!t.mrExcluded,
+    amount: t.amount, tag: t.tag || null, deduction: (t.deduction || 0) - cancelPart(t), eventType: t.eventType || null, mrExcluded: !!t.mrExcluded,
     fixedId: (t.fixedId && fxItem(t.fixedId)) ? t.fixedId : null,
   }));
   const sel = document.getElementById('copyMonth');
@@ -6126,7 +6168,7 @@ function openTxModalFromTemplate(t, date, fixedId) {
   document.getElementById('f_merchant').value = t.merchant || '';
   document.getElementById('f_memo').value = shiftMemoMonths(t.memo || '', ymIndex(monthKey(date)) - ymIndex(monthKey(t.date)));
   document.getElementById('f_amount').value = Number(t.amount || 0).toLocaleString('en-US');
-  document.getElementById('f_deduction').value = Number(t.deduction || 0).toLocaleString('en-US');
+  document.getElementById('f_deduction').value = (Number(t.deduction || 0) - cancelPart(t)).toLocaleString('en-US'); // 지난 결제의 부분취소는 옮기지 않음
   populateTagSelect(t.tag || '');
   document.getElementById('f_mrExcluded').checked = !!t.mrExcluded;
   populateTxFixedSelect(fixedId || t.fixedId || '');
@@ -7830,6 +7872,7 @@ function stageImport(data) {
     list.forEach(r => { if (r.__dup.dup || r.mergedInto) return; const d = scFindDuplicate(Object.assign({ kind }, r), LEDGER, dateIdx, usedDup, 1); if (d.dup) { usedDup.add(d.txId); if (d.sameApproval) r.__dup = d; else r.__near = d.why; } });
   });
   { const byId = new Map(LEDGER.map(t => [t.id, t])); expense.forEach(r => { if (r.__dup.dup) r.__dupTx = byId.get(r.__dup.txId); }); }
+  { const usedC = new Set(); expense.forEach(r => { if (r.__dup.dup || r.mergedInto) return; const t = scFindPartCancel(r, LEDGER, usedC); if (t) { usedC.add(t.id); r.__dup = { dup: true, why: `부분취소 — ${t.date} 결제의 공제액으로 등록됨` }; } }); }
   const mapRow = (r, kind) => {
     let dup = false, dupWhy = '';
     if (kind === 'saving') { dup = isDuplicate(Object.assign({ kind }, r), LEDGER, STATE.savings); if (dup) dupWhy = '같은 날짜·내용·금액이 이미 있음'; }
@@ -8619,6 +8662,7 @@ function init() {
   populateSelects();
   updateDeviceClass();
   setupDropzone();
+  mrKeepCalibrated();
   saveState();
   APP_BOOTING = false;
   switchView('dashboard');
@@ -9970,6 +10014,7 @@ function bindSmartInputs() {
 
 // ---------------- 거래내역: 취소 표시 ----------------
 function cancelChipHtml(t) {
+  if (cancelPart(t) > 0) return ` <span class="fx-chip cancel" title="부분취소 ${won(cancelPart(t))}">부분취소</span>`;
   if (!(t.type === 'expense' && Number(t.amount) < 0)) return '';
   const o = t.cancelOf ? STATE.transactions.find(x => x.id === t.cancelOf) : null;
   return ` <span class="fx-chip cancel" title="${o ? `${o.date} 결제 ${won(o.amount)}의 취소` : '취소'}">취소</span>`;
@@ -10575,6 +10620,7 @@ function sheetApply(changes, label) {
         if (Math.abs(tx.deduction || 0) > Math.abs(tx.amount)) throw new Error('공제액이 금액보다 큽니다.');
         if (tx.shares && (tx.deduction || 0) < shareSum(tx)) throw new Error('같이 낸 몫보다 공제액이 작습니다 — 수정 창에서 바꿔 주세요.');
         if (!isTagEligibleMethod(tx.method) && (STATE.settings.specialTags || []).includes(tx.tag)) tx.tag = null;
+        if (tx.dedCancel && !cancelPart(tx)) delete tx.dedCancel;
       } catch (e) { err = err || e.message; return; }
       STATE.transactions[i] = tx; n++; cells += k; before.push(old); after.push(tx);
       if (tx.type === 'expense' && tx.merchant && list.some(c => c.f === 'category' || c.f === 'merchant')) STATE.categoryMap[tx.merchant] = tx.category;
@@ -10896,11 +10942,16 @@ function shareSum(t) { return (t.shares || []).reduce((a, s) => a + (Number(s.am
 function shareUnpaid(t) { return (t.shares || []).reduce((a, s) => a + (s.paidAt ? 0 : Number(s.amount) || 0), 0); }
 function oweDotHtml(t) { const u = shareUnpaid(t); return u ? `<i class="owe-dot" title="받을 돈 ${won(u)}"></i>` : ''; }
 function splitChipHtml(t) { return t.splitId ? ` <span class="fx-chip split">나눔</span>` : ''; }
+let DED_CANCEL = false; // 거래 창: 공제액이 부분취소 금액인지
+function setDedCancel(on) {
+  DED_CANCEL = !!on; const b = document.getElementById('dedCancelTab'); b.classList.toggle('on', DED_CANCEL); b.setAttribute('aria-pressed', DED_CANCEL);
+  document.getElementById('f_dedHint').classList.toggle('hidden', DED_CANCEL);
+}
 let SHARE = null, SPLIT = null, SPLIT_OF = null; // SHARE: { eq, base, list }, SPLIT: [{ category, memo, amount }]
 function txShareSyncType() { const w = document.getElementById('f_share_wrap'); if (w) w.classList.toggle('hidden', TX_TYPE === 'income'); }
 function shareNameList() { const c = {}; STATE.transactions.forEach(t => (t.shares || []).forEach(s => { if (s.name) c[s.name] = (c[s.name] || 0) + 1; })); return Object.keys(c).sort((a, b) => c[b] - c[a]); }
 function txShareLoad(tx) {
-  SHARE = null; SPLIT = null; SPLIT_OF = tx && tx.splitId ? tx : null;
+  SHARE = null; SPLIT = null; SPLIT_OF = tx && tx.splitId ? tx : null; setDedCancel(tx && cancelPart(tx) > 0);
   if (tx && tx.shares && tx.shares.length) SHARE = { eq: false, base: Math.max(0, (tx.deduction || 0) - shareSum(tx)), list: tx.shares.map(s => Object.assign({}, s)) };
   document.getElementById('shareNames').innerHTML = shareNameList().slice(0, 40).map(n => `<option value="${escapeHtml(n)}"></option>`).join('');
   txShareSyncType(); txShareRender();
@@ -10983,7 +11034,7 @@ function splitApply(tx, parts) { // tx: 이미 목록에 있는 거래(첫 조�
   const sid = uid('sp'), rest = tx.amount - parts.reduce((a, p) => a + p.amount, 0), i = STATE.transactions.findIndex(t => t.id === tx.id);
   if (tx.importAmount == null && tx.approvalNo) tx.importAmount = tx.amount;
   tx.splitId = sid; tx.amount = rest;
-  const add = parts.map(p => { const n = Object.assign({}, tx, { id: uid('tx'), category: p.category, memo: p.memo || tx.memo, amount: p.amount, deduction: 0, eventType: null }); delete n.fixedId; delete n.importAmount; delete n.shares; return n; });
+  const add = parts.map(p => { const n = Object.assign({}, tx, { id: uid('tx'), category: p.category, memo: p.memo || tx.memo, amount: p.amount, deduction: 0, eventType: null }); delete n.fixedId; delete n.importAmount; delete n.shares; delete n.dedCancel; return n; });
   STATE.transactions.splice(i + 1, 0, ...add);
   splitNormalize();
 }
@@ -10993,7 +11044,7 @@ function splitNormalize() { // 조각이 하나만 남으면 보통 거래로, M
   STATE.transactions.forEach(t => { if (t.splitId) (g.get(t.splitId) || g.set(t.splitId, []).get(t.splitId)).push(t); else if (t.splitBase != null) delete t.splitBase; });
   g.forEach(list => {
     if (list.length < 2) { delete list[0].splitId; delete list[0].splitBase; return; }
-    let base = 0; list.forEach(t => { if (base) t.splitBase = base; else delete t.splitBase; base += t.amount; });
+    let base = 0; list.forEach(t => { if (base) t.splitBase = base; else delete t.splitBase; base += t.amount - cancelPart(t); });
   });
 }
 function splitMerge(sid) {
@@ -11002,6 +11053,7 @@ function splitMerge(sid) {
     const main = g[0], ids = new Set(g.slice(1).map(t => t.id)); ids.forEach(id => TOMB_FINAL.add(id));
     const m = Object.assign({}, main, { amount: g.reduce((a, t) => a + t.amount, 0), deduction: g.reduce((a, t) => a + (t.deduction || 0), 0) }), sh = g.flatMap(t => t.shares || []);
     if (sh.length) m.shares = sh; delete m.splitId; delete m.splitBase;
+    const pc = g.reduce((a, t) => a + cancelPart(t), 0); if (pc && pc * 2 >= m.deduction - shareSum(m)) m.dedCancel = true; else delete m.dedCancel;
     STATE.transactions = STATE.transactions.filter(t => !ids.has(t.id)).map(t => t.id === main.id ? m : t);
     logActivity('update', 'transaction', `나눈 거래 합치기 — ${txLabel(m)}`, g, m); saveState();
   });
@@ -11074,6 +11126,8 @@ function reconCompute() {
   const g = {}; rows.forEach(r => { if (!usedR.has(r._k) && card(r) > 0) { const k = r.date + '|' + scNormMerchant(r.merchant) + '|' + (r.method || ''); (g[k] = g[k] || []).push(r); } });
   Object.values(g).forEach(list => { if (list.length < 2) return; const sum = list.reduce((a, r) => a + card(r), 0), sum2 = list.reduce((a, r) => a + raw(r), 0); const t = (di.get(list[0].date) || []).find(t => !usedT.has(t.id) && sameM(t, list[0]) && scMerchantClose(t.merchant, list[0].merchant) && (Math.abs(t.amount - sum) <= 50 || Math.abs(t.amount - sum2) <= 50)); if (t) add('ok', list, [t], `${list.length}건을 한 줄로 기록`); });
   rows.forEach(r => { if (usedR.has(r._k) || card(r) <= 0) return; const ts = (di.get(r.date) || []).filter(t => !usedT.has(t.id) && sameM(t, r) && scMerchantClose(t.merchant, r.merchant)); if (ts.length > 1 && Math.abs(ts.reduce((a, t) => a + t.amount, 0) - card(r)) <= 50) add('ok', r, ts, `${ts.length}줄로 나눠 기록`); });
+  // 부분취소 행: 원결제의 공제액(부분취소)으로 적어 둔 경우
+  { const all = scCardView(STATE.transactions), usedC = new Set(); rows.forEach(r => { if (usedR.has(r._k) || card(r) >= 0) return; const t = scFindPartCancel(r, all, usedC); if (!t) return; usedC.add(t.id); usedR.add(r._k); items.push({ st: 'ok', date: r.date, name: r.merchant, card: card(r), ledger: 0, rows: [r], txs: [], note: `부분취소 · ${t.date.slice(5).replace('-', '.')} 결제의 공제액` }); }); }
   // 같은 가맹점인데 금액만 다름
   rows.forEach(r => { if (usedR.has(r._k)) return; const c = near(r, 1).filter(t => !usedT.has(t.id) && sameM(t, r) && Math.sign(t.amount) === Math.sign(card(r)) && scMerchantClose(t.merchant, r.merchant)).sort((a, b) => Math.abs(a.amount - card(r)) - Math.abs(b.amount - card(r)))[0]; if (c) add('diff', r, [c]); });
   // 파일 안의 결제·취소가 둘 다 장부에 없으면 '취소 짝'(생략해도 되는 건)
@@ -11180,6 +11234,29 @@ inboxAct = function (key, act, el) { if (act === 'paid') { const x = ibFind(key)
   commitCopy = wrap(commitCopy, '거래 복사');
   applyClsAudit = wrap(applyClsAudit, '분류 점검');
 })();
+
+// ---------------- v5.3.3: MR 취소 계산 변경 때 이미 실제 값으로 보정한 달의 합계 유지 ----------------
+// 보정은 '카드사 앱의 실제 값 − 계산값'을 저장하므로, 계산값이 바뀐 만큼 보정폭을 반대로 옮겨 그 달 합계를 그대로 둔다(한 번만).
+function mrBeforeV533(t, s) {
+  if (t.type !== 'expense' || t.mrExcluded || !s.mrEligibleMethods.includes(t.method) || (s.mrStartDate && t.date < s.mrStartDate)) return 0;
+  const sp = !!t.tag && s.specialTags.includes(t.tag), b = sp && t.tag === '해외' ? t.amount - Math.round(t.amount * 0.00177) : t.amount;
+  return Math.round(b / 1000) + (sp ? Math.round(b / 1000 * ((s.mrRates[t.method] || 1) - 1)) : 0);
+}
+function mrKeepCalibrated() {
+  const s = STATE.settings; if (s.mrV533) return;
+  s.mrV533 = true;
+  const last = new Map(); STATE.mrAdjustments.forEach(a => { if (a.kind === 'adjust' && a.bucket) last.set(monthKey(a.date) + '|' + a.bucket, a); });
+  if (!last.size) return;
+  const diff = new Map(), add = (k, v) => { if (v) diff.set(k, (diff.get(k) || 0) + v); };
+  STATE.transactions.forEach(t => {
+    if (!(t.amount < 0) || t.type !== 'expense') return;
+    const m = monthKey(t.date), b = tag => s.specialTags.includes(tag) ? 'special' : 'general';
+    add(m + '|' + b(t.tag), -mrBeforeV533(t, s)); add(m + '|' + b(mrTagOf(t)), computeMR(t, s) || 0);
+  });
+  const done = [];
+  diff.forEach((d, k) => { const a = last.get(k); if (!d || !a) return; const i = STATE.mrAdjustments.indexOf(a); STATE.mrAdjustments[i] = Object.assign({}, a, { amount: Number(a.amount) - d }); done.push(`${k.replace('|', ' ')} ${-d > 0 ? '+' : ''}${-d}`); });
+  if (done.length) logActivity('update', 'settings', `MR 취소 계산 변경 — 보정한 달 합계 유지(${done.join(', ')})`, null, null);
+}
 
 </script>
 </body>
