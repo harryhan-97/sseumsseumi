@@ -4048,7 +4048,7 @@ function parseStandardWorkbook(XLSXutils, workbook) {
 
 const STORAGE_KEY = 'ledger_app_v1';
 const BRAND_KEY = 'ledger_brand_name';
-const APP_VERSION = 'v5.3.1';
+const APP_VERSION = 'v5.3.2';
 // v4.7.0: 표준양식 템플릿 — 지출·수입·저축을 시트별 단순 표로(제목 1줄 + 행 수 제한 없음, 합계 행 없음).
 // 내 설정의 수단·구분·혜택 목록을 드롭다운으로 넣어 앱 안에서 바로 만든다(설정을 바꾸면 새로 받은 템플릿에 반영).
 const TEMPLATE_ROWS = 10000; // 드롭다운·서식을 미리 걸어 두는 행 수(이보다 많이 적어도 인식은 그대로 됨)
@@ -8166,7 +8166,7 @@ function restoreBackup(evt) {
       if (!data || !Array.isArray(data.transactions)) throw new Error('형식이 올바르지 않습니다.');
       if (!confirm('현재 데이터를 백업 파일 내용으로 덮어씁니다. 계속할까요?')) return;
       const prevLog = Array.isArray(STATE.activityLog) ? STATE.activityLog : [];
-      const prevTomb = STATE.tomb;
+      const prevTomb = STATE.tomb; undoClear();
       STATE = normalizeState(data);
       STATE.tomb = Object.assign({}, STATE.tomb, prevTomb); // 지웠다가 복원한 항목이 동기화에서 다시 지워지지 않게(저장할 때 '복원'으로 바뀜)
       STATE.activityLog = STATE.activityLog.concat(prevLog).slice(0, LOG_CAP);
@@ -8187,6 +8187,7 @@ function resetAllData() {
     activityLog: [], mrAdjustments: [], assetAccounts: [], recurringTemplates: [], fixedItems: [], savingsGoals: [], lastBackupAt: null,
   };
   STATE.settings.catV51 = true;
+  undoClear();
   logActivity('reset', 'data', '전체 데이터 초기화', null, null);
   saveState();
   switchView('dashboard');
@@ -10152,17 +10153,20 @@ function syncHash(v) { // 53비트 문자열 지문
   return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
 }
 // ---------------- 저장·지운 기록 ----------------
-// STATE.tomb = { id: [시각, 1 지움 | 0 다시 살림] } — 한쪽에 없는 항목은 이 기록이 있을 때만 '지운 것'으로 본다
+// STATE.tomb = { id: [시각, 1 지움 | 2 합쳐서 없앰 | 0 다시 살림] } — 한쪽에 없는 항목은 이 기록이 있을 때만 '지운 것'으로 본다
 const REV_KEY = 'ledger_rev_v1';
 let KNOWN_IDS = null, TAB_REV = null, TAB_RAW = null;
 function stateIds(st) { const s = new Set(); SYNC_LISTS.forEach(k => { if (k !== 'activityLog') (st[k] || []).forEach(x => s.add(x.id)); }); return s; }
 function knownReset() { KNOWN_IDS = stateIds(STATE); }
+const TOMB_FINAL = new Set(); // 합치기로 없어진 조각: 다른 기기가 고쳤어도 되살리지 않음(금액 이중 계산 방지) → 기록 값 2
+// 기기 시계가 어긋나도 나중에 한 일이 이기게: 이전 기록보다 항상 뒤의 시각
+function tombAt(prev) { const p = prev ? Date.parse(prev[0]) || 0 : 0; return new Date(Math.max(Date.now(), p + 1)).toISOString(); }
 function trackDeleted() {
-  const cur = stateIds(STATE), now = new Date().toISOString(), T = STATE.tomb && typeof STATE.tomb === 'object' && !Array.isArray(STATE.tomb) ? STATE.tomb : (STATE.tomb = {});
-  if (KNOWN_IDS) KNOWN_IDS.forEach(id => { if (!cur.has(id)) T[id] = [now, 1]; });
-  if (KNOWN_IDS) cur.forEach(id => { if (!KNOWN_IDS.has(id) && T[id] && T[id][1]) T[id] = [now, 0]; });
+  const cur = stateIds(STATE), T = STATE.tomb && typeof STATE.tomb === 'object' && !Array.isArray(STATE.tomb) ? STATE.tomb : (STATE.tomb = {});
+  if (KNOWN_IDS) KNOWN_IDS.forEach(id => { if (!cur.has(id)) { T[id] = [tombAt(T[id]), TOMB_FINAL.has(id) ? 2 : 1]; TOMB_FINAL.delete(id); } });
+  if (KNOWN_IDS) cur.forEach(id => { if (!KNOWN_IDS.has(id) && T[id] && T[id][1]) T[id] = [tombAt(T[id]), 0]; });
   KNOWN_IDS = cur;
-  const ks = Object.keys(T); if (ks.length > 12000) ks.sort((a, b) => String(T[a][0]).localeCompare(String(T[b][0]))).slice(0, ks.length - 10000).forEach(k => delete T[k]);
+  const ks = Object.keys(T); if (ks.length > 12000) { const old = new Date(Date.now() - 180 * 86400000).toISOString(); ks.forEach(k => { if (String(T[k][0]) < old) delete T[k]; }); } // 반년 지난 기록만 정리
 }
 function mergeTomb(a, b) { const o = Object.assign({}, a); Object.entries(b || {}).forEach(([k, v]) => { if (Array.isArray(v) && (!o[k] || String(v[0]) > String(o[k][0]))) o[k] = v; }); return o; }
 function storeState() { const raw = JSON.stringify(STATE); localStorage.setItem(STORAGE_KEY, raw); TAB_RAW = raw; TAB_REV = uid('r'); localStorage.setItem(REV_KEY, TAB_REV); }
@@ -10199,12 +10203,12 @@ function syncMerge(local, remote, base) {
     const L = local[k] || [], R = remote[k] || [], B = base && base.l ? (base.l[k] || {}) : null;
     const log = k === 'activityLog', rm = new Map(R.map(x => [x.id, x])), lset = new Set(L.map(x => x.id)), res = [];
     const dead = id => !!(tomb[id] && tomb[id][1]), edited = (x, h) => !!(B && B[x.id] && B[x.id] !== h); // 한쪽이 지웠어도 다른 쪽이 그 뒤 고쳤으면 살린다
-    const revive = id => { tomb[id] = [new Date().toISOString(), 0]; };
+    const revive = id => { tomb[id] = [tombAt(tomb[id]), 0]; }, final = id => tomb[id][1] === 2;
     L.forEach(x => {
       const r = rm.get(x.id), h = log ? 1 : syncHash(x);
       if (!r) {
         if (log) { if (!(B && B[x.id])) res.push(x); return; }   // 로그 비우기는 기준본으로 판단
-        if (dead(x.id)) { if (!edited(x, h)) { pulled++; return; } revive(x.id); }
+        if (dead(x.id)) { if (final(x.id) || !edited(x, h)) { pulled++; return; } revive(x.id); }
         res.push(x); return;
       }
       if (log) { res.push(x); return; }
@@ -10221,7 +10225,7 @@ function syncMerge(local, remote, base) {
     R.forEach(r => {
       if (lset.has(r.id)) return;
       if (log) { if (!(B && B[r.id])) res.push(r); return; }
-      if (dead(r.id)) { if (!edited(r, syncHash(r))) return; revive(r.id); }
+      if (dead(r.id)) { if (final(r.id) || !edited(r, syncHash(r))) return; revive(r.id); }
       res.push(r); pulled++;
     });
     if (log) { res.sort((a, b) => String(b.ts || '').localeCompare(String(a.ts || ''))); if (res.length > LOG_CAP) res.length = LOG_CAP; }
@@ -10995,7 +10999,7 @@ function splitNormalize() { // 조각이 하나만 남으면 보통 거래로, M
 function splitMerge(sid) {
   const g = STATE.transactions.filter(t => t.splitId === sid); if (g.length < 2) return;
   undoTrack('다시 합치기', () => {
-    const main = g[0], ids = new Set(g.slice(1).map(t => t.id));
+    const main = g[0], ids = new Set(g.slice(1).map(t => t.id)); ids.forEach(id => TOMB_FINAL.add(id));
     const m = Object.assign({}, main, { amount: g.reduce((a, t) => a + t.amount, 0), deduction: g.reduce((a, t) => a + (t.deduction || 0), 0) }), sh = g.flatMap(t => t.shares || []);
     if (sh.length) m.shares = sh; delete m.splitId; delete m.splitBase;
     STATE.transactions = STATE.transactions.filter(t => !ids.has(t.id)).map(t => t.id === main.id ? m : t);
