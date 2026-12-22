@@ -4048,7 +4048,7 @@ function parseStandardWorkbook(XLSXutils, workbook) {
 
 const STORAGE_KEY = 'ledger_app_v1';
 const BRAND_KEY = 'ledger_brand_name';
-const APP_VERSION = 'v5.3.0';
+const APP_VERSION = 'v5.3.1';
 // v4.7.0: 표준양식 템플릿 — 지출·수입·저축을 시트별 단순 표로(제목 1줄 + 행 수 제한 없음, 합계 행 없음).
 // 내 설정의 수단·구분·혜택 목록을 드롭다운으로 넣어 앱 안에서 바로 만든다(설정을 바꾸면 새로 받은 템플릿에 반영).
 const TEMPLATE_ROWS = 10000; // 드롭다운·서식을 미리 걸어 두는 행 수(이보다 많이 적어도 인식은 그대로 됨)
@@ -4203,9 +4203,11 @@ function logActivity(action, entity, summary, before, after) {
 let SAVE_FAILED = false;
 function saveState() {
   if (typeof splitNormalize === 'function') splitNormalize();
+  tabCatchUp();   // 다른 탭이 먼저 저장했으면 합친 뒤 저장
+  trackDeleted(); // 지운 항목 기록(동기화에서 '지움'과 '아직 못 받음'을 구분)
   STATE.__syncSavedAt = new Date().toISOString();
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(STATE));
+    storeState();
     SAVE_FAILED = false;
   } catch (e) {
     // 저장 공간 부족 등으로 실패해도 앱은 계속 동작(변경은 화면에만 남음) — 사용자에게 분명히 알림
@@ -4379,13 +4381,15 @@ async function connectGitHubSync(token, passphrase) {
         const diag = `[진단] Gist …${String(gistId).slice(-4)} · 데이터 ${remoteContent.length}자 · 입력한 암호 ${canonicalizePassphrase(passphrase).length}자`;
         return { ok: false, message: '암호가 올바르지 않아 기존 데이터를 열 수 없습니다. 컴퓨터의 "암호 확인"에서 복사해 붙여넣어 보세요. ' + diag };
       }
-      if (!hasLocalData || confirm('다른 기기에 이미 동기화된 데이터가 있습니다. 이 기기의 데이터를 그 내용으로 덮어쓸까요?\n(취소하면 이 기기 데이터를 유지하고, 다음 저장 시 그 데이터로 덮어씁니다)')) {
+      if (!hasLocalData || confirm('다른 기기에 이미 동기화된 데이터가 있습니다. 이 기기의 데이터를 그 내용으로 바꿀까요?\n(취소하면 이 기기 데이터와 합칩니다)')) {
         STATE = normalizeState(Object.assign({}, STATE, JSON.parse(decrypted)));
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(STATE));
+        knownReset(); storeState();
         setTimeout(checkCategoryMigration, 0);
+        cfg.remoteTag = syncTag(remoteContent);
+        syncSaveBase(STATE);
+      } else { // 합치기: 기준본 없이 합집합으로(이 기기에만 있는 거래를 '지운 것'으로 보지 않게)
+        localStorage.removeItem(SYNC_BASE_KEY); cfg.remoteTag = null; setTimeout(syncRun, 0);
       }
-      cfg.remoteTag = syncTag(remoteContent);
-      syncSaveBase(STATE);
     } else {
       // 원격에 아직 데이터가 없으면 이 기기 데이터로 새로 만듦
       const encrypted = await encryptForSync(JSON.stringify(STATE), passphrase);
@@ -5047,7 +5051,8 @@ function submitManualForm(evt) {
   if (!fxSel && !editId && tx.type === 'expense') autoFx = fxAutoLinkTx(tx); // v5.2.0: 가맹점·내용·금액이 확실히 맞으면 자동 연결
   if (editId) {
     const idx = STATE.transactions.findIndex(t => t.id === editId);
-    const before = idx >= 0 ? STATE.transactions[idx] : null;
+    if (idx < 0) { toast('다른 곳에서 삭제된 거래라 저장하지 않았습니다.'); closeTxModal(); return false; }
+    const before = STATE.transactions[idx];
     if (before && before.importAmount != null) tx.importAmount = before.importAmount;
     if (idx >= 0) STATE.transactions[idx] = tx;
     logActivity('update', 'transaction', `거래 수정 — ${txLabel(tx)}`, before, tx);
@@ -5377,6 +5382,7 @@ function renderLedger() {
   bindEntryRow();
   if (focusId) { const el = document.getElementById(focusId); if (el) { el.focus({ preventScroll: true }); if (el.setSelectionRange && el.type === 'text') { const n = el.value.length; el.setSelectionRange(n, n); } } }
   if (JUST_ADDED) { ledgerEnsureRow(JUST_ADDED); const tr = wrap.querySelector(`tr[data-id="${JUST_ADDED}"]`); if (tr && tr.scrollIntoView) tr.scrollIntoView({ block: 'nearest' }); JUST_ADDED = null; }
+  sheetRevalidate();
   sheetPaint();
 }
 // 많은 건수는 300줄씩 이어 그린다(전체 기간 수천 건도 바로 열림)
@@ -8160,7 +8166,9 @@ function restoreBackup(evt) {
       if (!data || !Array.isArray(data.transactions)) throw new Error('형식이 올바르지 않습니다.');
       if (!confirm('현재 데이터를 백업 파일 내용으로 덮어씁니다. 계속할까요?')) return;
       const prevLog = Array.isArray(STATE.activityLog) ? STATE.activityLog : [];
+      const prevTomb = STATE.tomb;
       STATE = normalizeState(data);
+      STATE.tomb = Object.assign({}, STATE.tomb, prevTomb); // 지웠다가 복원한 항목이 동기화에서 다시 지워지지 않게(저장할 때 '복원'으로 바뀜)
       STATE.activityLog = STATE.activityLog.concat(prevLog).slice(0, LOG_CAP);
       logActivity('restore', 'data', `백업 파일(${file.name})로 전체 데이터 복원`, null, null);
       saveState();
@@ -10143,11 +10151,39 @@ function syncHash(v) { // 53비트 문자열 지문
   h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
   return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
 }
+// ---------------- 저장·지운 기록 ----------------
+// STATE.tomb = { id: [시각, 1 지움 | 0 다시 살림] } — 한쪽에 없는 항목은 이 기록이 있을 때만 '지운 것'으로 본다
+const REV_KEY = 'ledger_rev_v1';
+let KNOWN_IDS = null, TAB_REV = null, TAB_RAW = null;
+function stateIds(st) { const s = new Set(); SYNC_LISTS.forEach(k => { if (k !== 'activityLog') (st[k] || []).forEach(x => s.add(x.id)); }); return s; }
+function knownReset() { KNOWN_IDS = stateIds(STATE); }
+function trackDeleted() {
+  const cur = stateIds(STATE), now = new Date().toISOString(), T = STATE.tomb && typeof STATE.tomb === 'object' && !Array.isArray(STATE.tomb) ? STATE.tomb : (STATE.tomb = {});
+  if (KNOWN_IDS) KNOWN_IDS.forEach(id => { if (!cur.has(id)) T[id] = [now, 1]; });
+  if (KNOWN_IDS) cur.forEach(id => { if (!KNOWN_IDS.has(id) && T[id] && T[id][1]) T[id] = [now, 0]; });
+  KNOWN_IDS = cur;
+  const ks = Object.keys(T); if (ks.length > 12000) ks.sort((a, b) => String(T[a][0]).localeCompare(String(T[b][0]))).slice(0, ks.length - 10000).forEach(k => delete T[k]);
+}
+function mergeTomb(a, b) { const o = Object.assign({}, a); Object.entries(b || {}).forEach(([k, v]) => { if (Array.isArray(v) && (!o[k] || String(v[0]) > String(o[k][0]))) o[k] = v; }); return o; }
+function storeState() { const raw = JSON.stringify(STATE); localStorage.setItem(STORAGE_KEY, raw); TAB_RAW = raw; TAB_REV = uid('r'); localStorage.setItem(REV_KEY, TAB_REV); }
+// 이 탭이 모르는 저장이 있으면(다른 탭) 내 변경과 합친다 → 합쳤으면 true
+function tabCatchUp() {
+  try {
+    const rev = localStorage.getItem(REV_KEY);
+    if (!TAB_REV || !rev || rev === TAB_REV) return false;
+    const raw = localStorage.getItem(STORAGE_KEY); if (!raw) return false;
+    trackDeleted();
+    STATE = normalizeState(syncMerge(STATE, normalizeState(JSON.parse(raw)), TAB_RAW ? syncBaseOf(JSON.parse(TAB_RAW)) : null).state);
+    TAB_REV = rev; TAB_RAW = raw; knownReset(); SC_CACHE = null; IB_CACHE = null;
+    return true;
+  } catch (e) { console.warn('다른 탭 내용 합치기 실패', e); return false; }
+}
 function syncBaseOf(st) {
-  const b = { l: {}, s: {}, m: {}, r: syncHash(st.recon || null) };
+  const b = { l: {}, s: {}, m: {}, rs: {}, rd: {} };
   SYNC_LISTS.forEach(k => { const o = b.l[k] = {}; (st[k] || []).forEach(x => { o[x.id] = k === 'activityLog' ? 1 : syncHash(x); }); });
   Object.keys(st.settings || {}).forEach(k => { b.s[k] = syncHash(st.settings[k]); });
   Object.keys(st.categoryMap || {}).forEach(k => { b.m[k] = syncHash(st.categoryMap[k]); });
+  const rc = st.recon || {}; Object.keys(rc.skip || {}).forEach(k => { b.rs[k] = syncHash(rc.skip[k]); }); Object.keys(rc.done || {}).forEach(k => { b.rd[k] = syncHash(rc.done[k]); });
   return b;
 }
 function syncSaveBase(st) { try { localStorage.setItem(SYNC_BASE_KEY, JSON.stringify(syncBaseOf(st))); } catch (e) { try { localStorage.removeItem(SYNC_BASE_KEY); } catch (e2) {} } }
@@ -10157,14 +10193,18 @@ function syncLoadBase() { try { return JSON.parse(localStorage.getItem(SYNC_BASE
 function syncMerge(local, remote, base) {
   const out = Object.assign({}, remote, local);
   let pulled = 0, conflicts = 0;
+  const tomb = mergeTomb(local.tomb, remote.tomb);
   const remoteNewer = String(remote.__syncSavedAt || '') > String(local.__syncSavedAt || '');
   SYNC_LISTS.forEach(k => {
     const L = local[k] || [], R = remote[k] || [], B = base && base.l ? (base.l[k] || {}) : null;
     const log = k === 'activityLog', rm = new Map(R.map(x => [x.id, x])), lset = new Set(L.map(x => x.id)), res = [];
+    const dead = id => !!(tomb[id] && tomb[id][1]), edited = (x, h) => !!(B && B[x.id] && B[x.id] !== h); // 한쪽이 지웠어도 다른 쪽이 그 뒤 고쳤으면 살린다
+    const revive = id => { tomb[id] = [new Date().toISOString(), 0]; };
     L.forEach(x => {
       const r = rm.get(x.id), h = log ? 1 : syncHash(x);
-      if (!r) { // 원격에 없음: 기준본에 있고 여기서 안 바꿨으면 다른 기기에서 지운 것
-        if (B && B[x.id] && (log || B[x.id] === h)) { if (!log) pulled++; return; }
+      if (!r) {
+        if (log) { if (!(B && B[x.id])) res.push(x); return; }   // 로그 비우기는 기준본으로 판단
+        if (dead(x.id)) { if (!edited(x, h)) { pulled++; return; } revive(x.id); }
         res.push(x); return;
       }
       if (log) { res.push(x); return; }
@@ -10180,8 +10220,9 @@ function syncMerge(local, remote, base) {
     });
     R.forEach(r => {
       if (lset.has(r.id)) return;
-      if (B && B[r.id] && (log || B[r.id] === syncHash(r))) return;   // 여기서 지운 것
-      res.push(r); if (!log) pulled++;
+      if (log) { if (!(B && B[r.id])) res.push(r); return; }
+      if (dead(r.id)) { if (!edited(r, syncHash(r))) return; revive(r.id); }
+      res.push(r); pulled++;
     });
     if (log) { res.sort((a, b) => String(b.ts || '').localeCompare(String(a.ts || ''))); if (res.length > LOG_CAP) res.length = LOG_CAP; }
     out[k] = res;
@@ -10207,12 +10248,17 @@ function syncMerge(local, remote, base) {
   out.settings.expenseCategoryGroups = Object.assign({}, (remote.settings || {}).expenseCategoryGroups, out.settings.expenseCategoryGroups);
   out.categoryMap = mergeKeys(local.categoryMap, remote.categoryMap, base && base.m);
   const lr = local.recon || {}, rr = remote.recon || {};
-  if (local.recon || remote.recon) out.recon = { done: Object.assign({}, rr.done, lr.done), skip: Object.assign({}, rr.skip, lr.skip) };
+  if (local.recon || remote.recon) out.recon = { done: mergeKeys(lr.done || {}, rr.done || {}, base && base.rd), skip: mergeKeys(lr.skip || {}, rr.skip || {}, base && base.rs) };
+  out.tomb = tomb;
   out.lastBackupAt = [local.lastBackupAt, remote.lastBackupAt].filter(Boolean).sort().pop() || null;
   out.__syncSavedAt = [local.__syncSavedAt, remote.__syncSavedAt].filter(Boolean).sort().pop();
   return { state: out, pulled, conflicts };
 }
-const syncBody = st => { const c = Object.assign({}, st); delete c.__syncSavedAt; delete c.lastBackupAt; return syncHash(c); };
+// 내용 비교용 지문 — 목록·키의 순서 차이는 무시(두 기기가 순서만 다른 내용을 번갈아 올리지 않게)
+function syncBody(st) {
+  const keys = o => Object.keys(o || {}).sort().map(k => k + '=' + syncHash(o[k])), rc = st.recon || {};
+  return syncHash([SYNC_LISTS.map(k => (st[k] || []).map(x => x.id + (k === 'activityLog' ? '' : syncHash(x))).sort()), keys(st.settings), keys(st.categoryMap), keys(st.tomb), keys(rc.skip), keys(rc.done)]);
+}
 
 let SYNC_BUSY = null, SYNC_AGAIN = false, SYNC_LAST_AT = 0;
 function syncRun() { // 한 번에 하나만 — 도는 중에 또 부르면 끝난 뒤 한 번 더
@@ -10227,6 +10273,7 @@ async function syncOnce() {
   setSyncStatus('확인 중…', 'busy');
   try {
     const content = await fetchSyncGist(cfg.token, cfg.gistId);
+    if (tabCatchUp()) { storeState(); syncAfterPull(); }
     let remoteBody = null;
     if (content) {
       const tag = syncTag(content), base = LOAD_FAILED ? null : syncLoadBase();
@@ -10238,21 +10285,21 @@ async function syncOnce() {
         if (changed) {
           STATE = normalizeState(m.state);
           if (typeof splitNormalize === 'function') splitNormalize();
-          localStorage.setItem(STORAGE_KEY, JSON.stringify(STATE));
+          knownReset(); storeState();
           syncAfterPull();
         }
         if (m.pulled || m.conflicts) toast(`다른 기기의 변경 ${m.pulled}건을 합쳤습니다.${m.conflicts ? ` 양쪽에서 고친 ${m.conflicts}건은 이 기기 내용으로 두었습니다.` : ''}`);
         syncSaveBase(remote); // 받은 것까지는 원격과 같음 — 올리기가 실패해도 다음에 올바르게 비교
-        cfg.remoteTag = tag; saveSyncConfig(cfg);
+        cfg.remoteTag = tag; cfg.remoteBody = remoteBody; saveSyncConfig(cfg);
         LOAD_FAILED = null;
       }
     }
     const nowBody = syncBody(STATE), base2 = syncLoadBase();
-    const same = remoteBody != null ? remoteBody === nowBody : !!(content && base2 && JSON.stringify(base2) === JSON.stringify(syncBaseOf(STATE)));
+    const same = remoteBody != null ? remoteBody === nowBody : !!(content && base2 && cfg.remoteBody === nowBody);
     if (!same) {
       const snap = JSON.stringify(STATE), encrypted = await encryptForSync(snap, cfg.passphrase);
       await updateSyncGist(cfg.token, cfg.gistId, encrypted);
-      cfg.remoteTag = syncTag(encrypted);
+      cfg.remoteTag = syncTag(encrypted); cfg.remoteBody = syncBody(JSON.parse(snap));
       syncSaveBase(JSON.parse(snap)); // 올리는 사이 바뀐 내용은 다음 번에
     }
     cfg.lastSyncedAt = new Date().toISOString();
@@ -10283,13 +10330,12 @@ function switchViewQuiet() { const y = window.scrollY; switchView(CURRENT_VIEW);
 function reloadFromStorage() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY); if (!raw || !STATE) return;
-    const m = /"__syncSavedAt":"([^"]+)"/.exec(raw.slice(-200)) || /"__syncSavedAt":"([^"]+)"/.exec(raw);
-    if (m && m[1] === STATE.__syncSavedAt) return;
-    STATE = normalizeState(JSON.parse(raw));
+    const rev = localStorage.getItem(REV_KEY); if (rev && rev === TAB_REV) return;
+    STATE = normalizeState(JSON.parse(raw)); TAB_RAW = raw; TAB_REV = rev; knownReset();
     syncAfterPull();
   } catch (e) { console.warn('다른 탭 내용 읽기 실패', e); }
 }
-window.addEventListener('storage', e => { if (e.key === STORAGE_KEY && e.newValue) reloadFromStorage(); });
+window.addEventListener('storage', e => { if (e.key === REV_KEY && e.newValue) reloadFromStorage(); });
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible' || !STATE) return;
   reloadFromStorage();
@@ -10398,6 +10444,11 @@ function undoStep(src, dst, dir, verb) {
   }
   syncUndoBtns();
 }
+// 알림의 '실행취소'를 그 작업의 되돌리기로(나눈 거래의 묶음까지 그대로 복원)
+function toastUndo(op) {
+  const btn = document.querySelector('#toast.show button'); if (!op || !btn) return;
+  btn.onclick = () => { document.getElementById('toast').classList.remove('show'); const i = UNDO.indexOf(op); if (i < 0) return; UNDO.splice(i, 1); undoStep([op], REDO, 'b', '되돌리기'); };
+}
 function undoLast() { undoStep(UNDO, REDO, 'b', '되돌리기'); }
 function redoLast() { undoStep(REDO, UNDO, 'a', '다시 하기'); }
 function undoRefresh() {
@@ -10461,9 +10512,13 @@ function updateLedgerFoot() {
 function sheetSelect(id, f, extend) {
   if (!LEDGER_IDX.has(id)) { SHEET = null; sheetPaint(); return; }
   if (extend && SHEET) SHEET.b = [id, f]; else SHEET = { a: [id, f], b: [id, f] };
+  SHEET.ids = sheetIds();
   ledgerEnsureRow(id);
   sheetPaint();
 }
+function sheetIds() { const a = LEDGER_IDX.get(SHEET.a[0]), b = LEDGER_IDX.get(SHEET.b[0]); return a == null || b == null || a === b ? null : LEDGER_ROWS.slice(Math.min(a, b), Math.max(a, b) + 1).map(t => t.id); }
+// 정렬·필터·수정으로 줄 순서가 달라지면 여러 줄 선택은 푼다(고르지 않은 줄이 범위에 들어가지 않게)
+function sheetRevalidate() { if (!SHEET || !SHEET.ids) return; const now = sheetIds(); if (!now || now.length !== SHEET.ids.length || now.some((id, i) => id !== SHEET.ids[i])) SHEET = null; }
 function sheetScroll() {
   const g = SHEET && LEDGER_IDX.get(SHEET.b[0]); if (g == null) return;
   const td = document.getElementById('ledgerTbody').children[g] && document.getElementById('ledgerTbody').children[g].children[SHEET_F.indexOf(SHEET.b[1]) + 1];
@@ -10687,7 +10742,7 @@ document.addEventListener('keydown', e => {
     const ch = []; for (let r = Math.max(g.r0, top + 1); r <= g.r1; r++) for (let c = g.c0; c <= g.c1; c++) ch.push({ id: LEDGER_ROWS[r].id, f: SHEET_F[c], raw: sheetText(LEDGER_ROWS[top], SHEET_F[c]) });
     const r = sheetApply(ch, '아래로 채우기'); sheetRefresh(); if (!r.err && r.cells) toast(`${r.cells}칸을 채웠습니다.`, '되돌리기', undoLast); return;
   }
-  if (mod && e.code === 'KeyA') { stop(); SHEET = { a: [LEDGER_ROWS[0].id, SHEET_F[0]], b: [LEDGER_ROWS[LEDGER_ROWS.length - 1].id, SHEET_F[SHEET_F.length - 1]] }; sheetPaint(); return; }
+  if (mod && e.code === 'KeyA') { stop(); SHEET = { a: [LEDGER_ROWS[0].id, SHEET_F[0]], b: [LEDGER_ROWS[LEDGER_ROWS.length - 1].id, SHEET_F[SHEET_F.length - 1]] }; SHEET.ids = sheetIds(); sheetPaint(); return; }
   const arrows = { ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1] };
   if (arrows[e.key]) { stop(); sheetMove(arrows[e.key][0], arrows[e.key][1], e.shiftKey, mod); return; }
   if (mod || e.altKey) return;
@@ -11112,8 +11167,9 @@ inboxAct = function (key, act, el) { if (act === 'paid') { const x = ibFind(key)
   const wrap = (fn, label) => function () { const a = arguments, self = this; return undoTrack(typeof label === 'function' ? label.apply(null, a) : label, () => fn.apply(self, a)); };
   submitManualForm = wrap(submitManualForm, () => document.getElementById('editId').value ? '거래 수정' : '거래 추가');
   entrySave = wrap(entrySave, '거래 추가');
-  deleteTransaction = wrap(deleteTransaction, '거래 삭제');
-  bulkDelete = wrap(bulkDelete, () => `${SELECTED_IDS.size}건 삭제`);
+  const withToast = fn => function () { const n = UNDO[UNDO.length - 1], r = fn.apply(this, arguments), op = UNDO[UNDO.length - 1]; if (op !== n) toastUndo(op); return r; };
+  deleteTransaction = withToast(wrap(deleteTransaction, '거래 삭제'));
+  bulkDelete = withToast(wrap(bulkDelete, () => `${SELECTED_IDS.size}건 삭제`));
   applyBulkCategory = wrap(applyBulkCategory, () => `${SELECTED_IDS.size}건 ${BULK_FIELD === 'method' ? '수단' : '구분'} 변경`);
   const _imp = commitImport, _impT = wrap(commitImport, '가져오기'); commitImport = function () { return IMPORT_STAGE.some(r => r.include && r.kind === 'saving') ? _imp() : _impT(); }; // 저축이 섞이면 알림의 실행취소로(저축까지 함께)
   const _sv = submitSavingForm; let svBusy = 0; submitSavingForm = function (e) { if (Date.now() - svBusy < 250) { e.preventDefault(); return false; } svBusy = Date.now(); return _sv(e); }; // 연속 Enter 중복 저장 방지
